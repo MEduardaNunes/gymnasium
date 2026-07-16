@@ -35,7 +35,7 @@ class FrozenLakeAgent:
         self.training_error.append(td_error)
 
     def decay_epsilon(self):
-        self.epsilon_history.append(self.epsilon)  # NOVO
+        self.epsilon_history.append(self.epsilon)
         self.epsilon = max(self.final_epsilon, self.epsilon * self.epsilon_decay)
 
 
@@ -44,10 +44,6 @@ def get_moving_avgs(arr, window, convolution_mode):
 
 
 def plot(episode_rewards, episode_lengths, agent, rolling_length=500):
-    """Gráficos gerais de treinamento: reward, tamanho do episódio e erro TD.
-    Recebe listas próprias (episode_rewards/episode_lengths) em vez do
-    return_queue/length_queue do wrapper, que por padrão só guarda os
-    últimos 100 episódios e por isso "esquece" o treino inteiro."""
     fig, axs = plt.subplots(ncols=3, figsize=(15, 5))
 
     axs[0].set_title("Episode rewards (win rate)")
@@ -86,8 +82,6 @@ def plot_epsilon_decay(agent):
 
 
 def plot_success_rate_blocks(episode_rewards, block_size=1000):
-    """Taxa de sucesso (episódios com reward > 0) por bloco de episódios.
-    Mais claro que a média móvel contínua para ver a evolução em etapas."""
     rewards = np.array(episode_rewards).flatten()
     n_blocks = len(rewards) // block_size
     success_rates = [
