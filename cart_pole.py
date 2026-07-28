@@ -1,312 +1,321 @@
-import random
-from collections import deque
 import gymnasium as gym
+import math
+import random
+import matplotlib
+import matplotlib.pyplot as plt
+from collections import namedtuple, deque
 import numpy as np
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from matplotlib import pyplot as plt
+import torch.nn.functional as F
+
 import time
 import os
 
+# Set up do ambiente
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+is_ipython = 'inline' in matplotlib.get_backend()
+if is_ipython:
+    from IPython import display
 
-GAMMA = 0.99
-LR = 1e-4
-BATCH_SIZE = 64
-MEMORY_SIZE = 100000
 
-EPSILON_START = 1.0
-EPSILON_END = 0.05
-EPSILON_DECAY = 0.997
-
-TARGET_UPDATE = 250
-NUM_EPISODES = 1000
-TRAIN_START = 1000
-TRAIN_INTERVAL = 1
-
-GRAD_CLIP_NORM = 10.0
-
+device = torch.device(
+    "cuda" if torch.cuda.is_available() else
+    "mps" if torch.backends.mps.is_available() else
+    "cpu"
+)
 
 # Rede Neural
 class DQN(nn.Module):
     def __init__(self, state_size, action_size):
-        super().__init__()
-
-        self.network = nn.Sequential(
-            nn.Linear(state_size, 128),
-            nn.ReLU(),
-            nn.Linear(128, 128),
-            nn.ReLU(),
-            nn.Linear(128, action_size)
-        )
+        super(DQN, self).__init__()
+        self.layer1 = nn.Linear(state_size, 128)
+        self.layer2 = nn.Linear(128, 128)
+        self.layer3 = nn.Linear(128, action_size)
 
     def forward(self, x):
-        return self.network(x)
+        x = F.relu(self.layer1(x))
+        x = F.relu(self.layer2(x))
+        return self.layer3(x)
 
 
-# Replay Buffer
+# Buffer de memória
+Transition = namedtuple('Transition', ('state', 'action', 'next_state', 'reward'))
+
 class ReplayBuffer:
     def __init__(self, capacity):
-        self.buffer = deque(maxlen=capacity)
+        self.buffer = deque([], maxlen=capacity)
 
-    def push(self, state, action, reward, next_state, done):
-        self.buffer.append(
-            (state, action, reward, next_state, done)
-        )
+    def push(self, *args):
+        self.buffer.append(Transition(*args))
 
     def sample(self, batch_size):
-        batch = random.sample(self.buffer, batch_size)
-        states, actions, rewards, next_states, dones = zip(*batch)
-
-        return (
-            np.array(states, dtype=np.float32),
-            np.array(actions, dtype=np.int64),
-            np.array(rewards, dtype=np.float32),
-            np.array(next_states, dtype=np.float32),
-            np.array(dones, dtype=np.float32),
-        )
-
+        return random.sample(self.buffer, batch_size)
+    
     def __len__(self):
         return len(self.buffer)
 
-
-# Escolha da ação (e-greedy)
-def get_action(state, epsilon, policy_net, action_space):
-    if np.random.rand() < epsilon:
-        return action_space.sample()  # explore
-
-    state_t = torch.from_numpy(np.array(state, dtype=np.float32)).unsqueeze(0).to(DEVICE)
-
-    policy_net.eval()
-    with torch.no_grad():
-        q_values = policy_net(state_t)
-
-    return torch.argmax(q_values, dim=1).item()  # exploit
-
-
-# Treinamento
-def optimize_model(policy_net, target_net, optimizer, criterion, memory):
-    if len(memory) < BATCH_SIZE:
-        return None
-
-    states, actions, rewards, next_states, dones = memory.sample(BATCH_SIZE)
-
-    states = torch.from_numpy(states).to(DEVICE)
-    actions = torch.from_numpy(actions).unsqueeze(1).to(DEVICE)
-    rewards = torch.from_numpy(rewards).unsqueeze(1).to(DEVICE)
-    next_states = torch.from_numpy(next_states).to(DEVICE)
-    dones = torch.from_numpy(dones).unsqueeze(1).to(DEVICE)
-
-    policy_net.train()
-    current_q = policy_net(states).gather(1, actions)
-
-    with torch.no_grad():
-        next_actions = policy_net(next_states).argmax(dim=1, keepdim=True)
-        next_q = target_net(next_states).gather(1, next_actions)
-        target_q = rewards + GAMMA * next_q * (1 - dones)
-
-    loss = criterion(current_q, target_q)
-
-    optimizer.zero_grad()
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(policy_net.parameters(), GRAD_CLIP_NORM)
-    optimizer.step()
-
-    return loss.item()
-
-
-def test_agent(env, policy_net, num_episodes=100):
-    total_rewards = []
-
-    for _ in range(num_episodes):
+# Agente
+class CartPoleAgent:
+    def __init__(self, env, learning_rate=3e-4, eps_start=0.9, eps_end=0.01, eps_decay=2500, tau=0.005, batch_size=128, gamma=0.99, memory_size=10000):
         state, _ = env.reset()
-        episode_over = False
-        total_reward = 0
+        self.env = env
+        self.state_size = len(state)
+        self.action_size = env.action_space.n
+        self.steps_done = 0
 
-        while not episode_over:
-            action = get_action(state, epsilon=0.0, policy_net=policy_net, action_space=env.action_space)
-            next_state, reward, terminated, truncated, _ = env.step(action)
-            episode_over = terminated or truncated
-            state = next_state
-            total_reward += reward
+        self.learning_rate = learning_rate
+        self.eps_start = eps_start
+        self.eps_end = eps_end
+        self.eps_decay = eps_decay
+        self.tau = tau
+        self.batch_size = batch_size
+        self.gamma = gamma
+        self.memory_size = memory_size
 
-        total_rewards.append(total_reward)
+        self.episode_durations = []
+        self.losses = []
+        self.eps_history = []
+        self.wins = []
+        self.wins_rates = []
 
-    win_rate = np.mean(np.array(total_rewards) >= 500)
-    std_reward = np.std(total_rewards)
-    avg_reward = np.mean(total_rewards)
+        self.policy_net = DQN(self.state_size, self.action_size).to(device)
+        self.target_net = DQN(self.state_size, self.action_size).to(device)
+        self.target_net.load_state_dict(self.policy_net.state_dict())
+        self.optimizer = optim.AdamW(self.policy_net.parameters(), lr=self.learning_rate, amsgrad=True)
+        self.memory = ReplayBuffer(self.memory_size)
 
-    print(f"Recompensa média: {avg_reward:.2f}")
-    print(f"Desvio padrão: {std_reward:.2f}")
-    print(f"Recompensa mínima: {np.min(total_rewards)}")
-    print(f"Recompensa máxima: {np.max(total_rewards)}")
-    print(f"Mediana: {np.median(total_rewards)}")
-    print(f"Taxa de vitórias: {win_rate:.2f}")
+    def get_action(self, state):
+        sample = random.random()
+        eps_threshold = self.eps_end + (self.eps_start - self.eps_end) * \
+                math.exp(-1. * self.steps_done / self.eps_decay)
+
+        self.eps_history.append(eps_threshold)
+        self.steps_done += 1
+
+        if sample > eps_threshold:
+            with torch.no_grad():
+                return self.policy_net(state).max(1).indices.view(1, 1) # Exploit
+    
+        else:
+            return torch.tensor([[random.randrange(self.action_size)]], device=device, dtype=torch.long) # Explore
+
+    def optimize_model(self):
+        if len(self.memory) < self.batch_size:
+            return
+
+        transitions = self.memory.sample(self.batch_size)
+        batch = Transition(*zip(*transitions))
+
+        non_final_mask = torch.tensor(tuple(map(lambda s: s is not None, batch.next_state)), device=device, dtype=torch.bool)
+        non_final_next_states = torch.cat([s for s in batch.next_state if s is not None])
+
+        state_batch = torch.cat(batch.state)
+        action_batch = torch.cat(batch.action)
+        reward_batch = torch.cat(batch.reward)
+
+        state_action_values = self.policy_net(state_batch).gather(1, action_batch)
+
+        next_state_values = torch.zeros(self.batch_size, device=device)
+        with torch.no_grad():
+            next_state_values[non_final_mask] = self.target_net(non_final_next_states).max(1).values
+
+        expected_state_action_values = (next_state_values * self.gamma) + reward_batch
+
+        criterion = nn.SmoothL1Loss()
+        loss = criterion(state_action_values, expected_state_action_values.unsqueeze(1))
+
+        self.optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_value_(self.policy_net.parameters(), 100)
+        self.optimizer.step()
+
+        self.losses.append(loss.item())
+
+    def update_target_network(self):
+        target_net_state_dict = self.target_net.state_dict()
+        policy_net_state_dict = self.policy_net.state_dict()
+        for key in target_net_state_dict:
+            target_net_state_dict[key] = policy_net_state_dict[key] * self.tau + target_net_state_dict[key] * (1 - self.tau)
+        self.target_net.load_state_dict(target_net_state_dict)
+
+    def test(self, num_episodes=100):
+        self.policy_net.eval()
+
+        total_rewards = []
+
+        for _ in range(num_episodes):
+            state, _ = self.env.reset()
+            state = torch.tensor(state, dtype=torch.float32, device=device).unsqueeze(0)
+            episode_over = False
+            total_reward = 0
+
+            while not episode_over:
+                with torch.no_grad():
+                    action = self.policy_net(state).argmax(dim=1).view(1,1)
+                next_state, reward, terminated, truncated, _ = self.env.step(action.item())
+                episode_over = terminated or truncated
+                state = torch.tensor(next_state, dtype=torch.float32, device=device).unsqueeze(0)
+                total_reward += reward
+
+            total_rewards.append(total_reward)
+
+        win_rate = np.mean(np.array(total_rewards) >= 500)
+        std_reward = np.std(total_rewards)
+        avg_reward = np.mean(total_rewards)
+
+        print(f"Recompensa média: {avg_reward:.2f}")
+        print(f"Desvio padrão: {std_reward:.2f}")
+        print(f"Recompensa mínima: {np.min(total_rewards)}")
+        print(f"Recompensa máxima: {np.max(total_rewards)}")
+        print(f"Mediana: {np.median(total_rewards)}")
+        print(f"Taxa de vitórias: {win_rate:.2f}")
 
 
-def visualize_agent(policy_net):
-    env = gym.make("CartPole-v1", render_mode="human")
+def plot_durations(agent, show_result=False):
+    plt.figure(1)
+    durations_t = torch.tensor(agent.episode_durations, dtype=torch.float)
+    if show_result:
+        plt.title('Result')
+    else:
+        plt.clf()
+        plt.title('Training...')
+    plt.xlabel('Episode')
+    plt.ylabel('Duration')
+    plt.plot(durations_t.numpy())
 
-    state, _ = env.reset()
-    done = False
+    if len(durations_t) >= 100:
+        means = durations_t.unfold(0, 100, 1).mean(1).view(-1)
+        means = torch.cat((torch.zeros(99), means))
+        plt.plot(means.numpy())
 
-    policy_net.eval()
+    plt.pause(0.001)
 
-    while not done:
-        action = get_action(
-            state,
-            epsilon=0.0,
-            policy_net=policy_net,
-            action_space=env.action_space
-        )
-
-        state, _, terminated, truncated, _ = env.step(action)
-
-        done = terminated or truncated
-
-        time.sleep(0.02)
+    if is_ipython:
+        if not show_result:
+            display.display(plt.gcf())
+            display.clear_output(wait=True)
+        else:
+            display.display(plt.gcf())
 
 
-def moving_average(data, window=50):
-    return np.convolve(data, np.ones(window)/window, mode='valid')
+def get_moving_avgs(arr, window, convolution_mode):
+    return np.convolve(np.array(arr).flatten(), np.ones(window), mode=convolution_mode) / window
 
 
-def plot_metrics(episode_rewards, episode_lengths, epsilons, losses, loss_window=100):
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+def plot(agent, rolling_length=500):
+    fig, axs = plt.subplots(ncols=3, figsize=(15, 5))
 
-    rewards_ma = moving_average(episode_rewards)
-    axes[0, 0].plot(episode_rewards, alpha=0.3, label="Original")
-    axes[0, 0].plot(rewards_ma, label="Média Móvel")
-    axes[0, 0].set_title("Recompensa por Episódio")
-    axes[0, 0].set_xlabel("Episódio")
-    axes[0, 0].set_ylabel("Recompensa")
-    axes[0, 0].legend()
+    axs[0].set_title("Win rate")
+    reward_moving_average = get_moving_avgs(agent.wins_rates, rolling_length, "valid")
+    axs[0].plot(range(len(agent.wins_rates)), agent.wins_rates)
+    axs[0].set_ylabel("Média de reward (~ taxa de vitória)")
+    axs[0].set_xlabel("Episódio")
 
-    lengths_ma = moving_average(episode_lengths)
-    axes[0, 1].plot(episode_lengths, alpha=0.3, label="Original")
-    axes[0, 1].plot(lengths_ma, label="Média Móvel")
-    axes[0, 1].set_title("Duração do Episódio")
-    axes[0, 1].set_xlabel("Episódio")
-    axes[0, 1].set_ylabel("Duração")
-    axes[0, 1].legend()
+    axs[1].set_title("Episode lengths")
+    length_moving_average = get_moving_avgs(agent.episode_durations, rolling_length, "valid")
+    axs[1].plot(range(len(agent.episode_durations)), agent.episode_durations)
+    axs[1].set_ylabel("Comprimento médio do episódio")
+    axs[1].set_xlabel("Episódio")
 
-    axes[1, 0].plot(epsilons)
-    axes[1, 0].set_title("Epsilon por Episódio")
-    axes[1, 0].set_xlabel("Episódio")
-    axes[1, 0].set_ylabel("Epsilon")
+    axs[2].set_title("Training Error")
+    training_error_moving_average = get_moving_avgs(agent.losses, rolling_length, "same")
+    axs[2].plot(range(len(training_error_moving_average)), training_error_moving_average)
+    axs[2].set_ylabel("TD Error")
+    axs[2].set_xlabel("Step")
 
-    losses_ma = moving_average(losses, window=loss_window)
-    axes[1, 1].plot(losses, alpha=0.3, label="Original")
-    axes[1, 1].plot(losses_ma, label="Média Móvel")
-    axes[1, 1].set_title("Erro de Treinamento (média móvel)")
-    axes[1, 1].set_xlabel("Passo de Treinamento")
-    axes[1, 1].set_ylabel("Erro")
-    axes[1, 1].legend()
-
-    fig.tight_layout()
+    plt.tight_layout()
     plt.show()
 
 
-def plot_win_rate(win_rates):
-    plt.figure(figsize=(8, 6))
-    plt.plot(win_rates)
-    plt.title("Taxa de Vitórias (Média Móvel)")
-    plt.xlabel("Episódio")
-    plt.ylabel("Taxa de Vitórias")
-    plt.ylim(0, 1)
-    plt.grid()
+def plot_epsilon_decay(agent):
+    """Mostra como o epsilon (exploração) caiu ao longo dos episódios."""
+    plt.figure(figsize=(8, 4))
+    plt.plot(agent.eps_history)
+    plt.title("Decaimento do epsilon (exploração vs exploração)")
+    plt.xlabel("Step")
+    plt.ylabel("Epsilon")
+    plt.axhline(agent.eps_history[-1], color="red", linestyle="--", label="epsilon mínimo")
+    plt.legend()
     plt.tight_layout()
     plt.show()
 
 
 def main():
+    # Setup do ambiente e agente
     env = gym.make("CartPole-v1")
+    agent = CartPoleAgent(env)
 
-    state_size = env.observation_space.shape[0]
-    action_size = env.action_space.n
+    NUM_EPISODES = 500
 
-    episode_rewards = []
-    episode_lengths = []
-    epsilons = []
-    losses = []
-    wins = []
-    win_rates = []
+    # Seed para reproducibilidade
+    seed = 42
+    random.seed(seed)
+    torch.manual_seed(seed)
+    agent.env.reset(seed=seed)
+    agent.env.action_space.seed(seed)
+    agent.env.observation_space.seed(seed)
+    if torch.cuda.is_available():
+         torch.cuda.manual_seed(seed)
+    np.random.seed(seed)
 
+    agent.policy_net.train()
 
-    for seed in [0, 1, 2]:
-        global_step = 0
+    # Loop de treinamento
+    print(f"Treinando com seed {seed}...")
 
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
+    plt.ion()
 
-        env.reset(seed=seed)
-        env.action_space.seed(seed)
+    for episode in range(NUM_EPISODES):
+        state, _ = env.reset(seed=seed + episode)
+        state = torch.tensor(state, dtype=torch.float32, device=device).unsqueeze(0)
+        done = False
+        total_reward = 0
 
-        policy_net = DQN(state_size, action_size).to(DEVICE)
-        target_net = DQN(state_size, action_size).to(DEVICE)
-        target_net.load_state_dict(policy_net.state_dict())
-        target_net.eval()
+        while not done:
+            action = agent.get_action(state)
+            next_state, reward, terminated, truncated, _ = env.step(action.item())
+            reward_value = reward
+            reward = torch.tensor([reward], device=device)
+            done = terminated or truncated
 
-        optimizer = optim.Adam(policy_net.parameters(), lr=LR, eps=1e-5)
-        criterion = nn.SmoothL1Loss()
+            if terminated:
+                next_state = None
+            else:
+                next_state = torch.tensor(next_state, dtype=torch.float32, device=device).unsqueeze(0)
 
-        memory = ReplayBuffer(MEMORY_SIZE)
-        epsilon = EPSILON_START
+            agent.memory.push(state, action, next_state, reward)
+            state = next_state
+            total_reward += reward_value
 
-        print(f"Treinando com seed {seed}...")
+            agent.optimize_model()    
+            agent.update_target_network()
 
-        for _ in range(NUM_EPISODES):
-            state, _ = env.reset()
-            episode_over = False
-            total_reward = 0
+            if done:
+                agent.episode_durations.append(total_reward)
+                plot_durations(agent, show_result=False)
+                break
 
-            while not episode_over:
-                action = get_action(state, epsilon, policy_net, env.action_space)
-                next_state, reward, terminated, truncated, _ = env.step(action)
-                episode_over = terminated or truncated
+        agent.wins.append(1 if total_reward >= 500 else 0)       
+    
+    plot_durations(agent, show_result=True)
+    plt.ioff()
+    plt.show()
 
-                memory.push(state, action, reward, next_state, episode_over)
+    window = 50
+    for i in range(len(agent.wins) - NUM_EPISODES, len(agent.wins)):
+        start = max(len(agent.wins) - NUM_EPISODES, i - window + 1)
+        agent.wins_rates.append(np.mean(agent.wins[start:i + 1]))
 
-                loss = None
-                if len(memory) >= TRAIN_START and global_step % TRAIN_INTERVAL == 0:
-                    loss = optimize_model(policy_net, target_net, optimizer, criterion, memory)
-                    if loss is not None:
-                        losses.append(loss)
+    agent.test()
 
-                state = next_state
-                total_reward += reward
+    plot(agent)
+    plot_epsilon_decay(agent)
 
-                global_step += 1
-                
-                if global_step % TARGET_UPDATE == 0:
-                    target_net.load_state_dict(policy_net.state_dict())
-
-            epsilon = max(EPSILON_END, epsilon * EPSILON_DECAY)
-            episode_rewards.append(total_reward)
-            episode_lengths.append(total_reward)  # em CartPole recompensa = duração
-            epsilons.append(epsilon)
-            wins.append(1 if total_reward >= 500 else 0)  # vitória = atingiu o limite de passos
-
-            print(f"Episódio {len(episode_rewards)}: Recompensa = {total_reward}, Epsilon = {epsilon:.4f}")
-            
-
-        window = 50
-        for i in range(len(wins) - NUM_EPISODES, len(wins)):
-            start = max(len(wins) - NUM_EPISODES, i - window + 1)
-            win_rates.append(np.mean(wins[start:i + 1]))
-
-        test_agent(env, policy_net)
-        visualize_agent(policy_net)
-
-    plot_metrics(episode_rewards, episode_lengths, epsilons, losses)
-    plot_win_rate(win_rates)
-
-    env.close()
-
+    agent.env.close()
 
 if __name__ == "__main__":
     main()
